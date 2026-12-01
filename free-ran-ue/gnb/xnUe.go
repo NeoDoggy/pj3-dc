@@ -2,25 +2,21 @@ package gnb
 
 import (
 	"net"
+
+	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 )
 
 type XnUe struct {
 	imsi string
 
-	ulTeid []byte
-	dlTeid []byte
-
-	dataPlaneAddress *net.UDPAddr
+	*ranSession
 }
 
 func NewXnUe(imsi string, dlTeid []byte, dataPlaneAddress *net.UDPAddr) *XnUe {
 	return &XnUe{
 		imsi: imsi,
 
-		ulTeid: []byte{},
-		dlTeid: dlTeid,
-
-		dataPlaneAddress: dataPlaneAddress,
+		ranSession: &ranSession{id: constant.PDU_SESSION_ID, dlTeid: dlTeid, dataPlaneAddress: dataPlaneAddress},
 	}
 }
 
@@ -30,24 +26,4 @@ func (x *XnUe) Release(teidGenerator *TeidGenerator) {
 
 func (x *XnUe) GetIMSI() string {
 	return x.imsi
-}
-
-func (x *XnUe) GetUlTeid() []byte {
-	return x.ulTeid
-}
-
-func (x *XnUe) GetDlTeid() []byte {
-	return x.dlTeid
-}
-
-func (x *XnUe) GetDataPlaneAddress() *net.UDPAddr {
-	return x.dataPlaneAddress
-}
-
-func (x *XnUe) SetUlTeid(ulTeid []byte) {
-	x.ulTeid = ulTeid
-}
-
-func (x *XnUe) SetDataPlaneAddress(dataPlaneAddress *net.UDPAddr) {
-	x.dataPlaneAddress = dataPlaneAddress
 }

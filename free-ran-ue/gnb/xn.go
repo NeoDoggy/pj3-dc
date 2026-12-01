@@ -1,10 +1,12 @@
 package gnb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 	"github.com/free5gc/ngap/aper"
@@ -59,6 +61,15 @@ func (x *XnPdu) Unmarshal(data []byte) error {
 }
 
 func xnInterfaceProcessor(conn net.Conn, g *Gnb) {
+	defer func() {
+		if err := conn.Close(); err != nil {
+			g.XnLog.Warnln(err)
+		}
+	}()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		g.XnLog.Warnln(err)
+		return
+	}
 	buffer := make([]byte, 4096)
 	n, err := conn.Read(buffer)
 	if err != nil {
@@ -76,6 +87,10 @@ func xnInterfaceProcessor(conn net.Conn, g *Gnb) {
 	g.XnLog.Tracef("Received XN PDU: %+v", xnPdu)
 	g.XnLog.Debugln("Receive XN PDU")
 
+	if bytes.Equal(xnPdu.Data, []byte("release")) {
+		xnReleaseUeProcessor(g, conn, xnPdu.Imsi)
+		return
+	}
 	ngapMsg, err := message.Parse(xnPdu.Data)
 	if err != nil {
 		g.XnLog.Warnf("Error decoding NGAP PDU: %v", err)
@@ -124,72 +139,67 @@ func buildDCQosFlowPerTNLInformationItem(dlTeid []byte, ranN3Ip string) ie.QosFl
 }
 
 func xnPduSessionResourceSetupProcessor(g *Gnb, conn net.Conn, imsi string, msg *message.PDUSessionResourceSetupRequest) {
-	var pduSessionResourceSetupRequestTransfer ie.PDUSessionResourceSetupRequestTransfer
-
-	if msg.PDUSessionResourceSetupListSUReq != nil {
-		for _, pduSessionResourceSetupItem := range msg.PDUSessionResourceSetupListSUReq.List {
-			if pduSessionResourceSetupItem.PDUSessionResourceSetupRequestTransfer == nil {
-				continue
+	if msg.PDUSessionResourceSetupListSUReq == nil || len(msg.PDUSessionResourceSetupListSUReq.List) != 1 {
+		g.XnLog.Errorln("Expected one Xn session setup item")
+		return
+	}
+	item := msg.PDUSessionResourceSetupListSUReq.List[0]
+	if item.PDUSessionID == nil || item.PDUSessionResourceSetupRequestTransfer == nil {
+		g.XnLog.Errorln("Missing Xn session setup IE")
+		return
+	}
+	var request ie.PDUSessionResourceSetupRequestTransfer
+	if err := ie.UnmarshalBinary(*item.PDUSessionResourceSetupRequestTransfer, &request); err != nil {
+		g.XnLog.Errorln(err)
+		return
+	}
+	var ulTeid []byte
+	if request.ProtocolIEs != nil {
+		for _, field := range request.ProtocolIEs.List {
+			if field.ULNGUUPTNLInformation != nil {
+				if tunnel, ok := field.ULNGUUPTNLInformation.Choice.(*ie.GTPTunnel); ok && tunnel.GTPTEID != nil {
+					ulTeid = tunnel.GTPTEID.Value
+				}
 			}
-			if err := ie.UnmarshalBinary(*pduSessionResourceSetupItem.PDUSessionResourceSetupRequestTransfer, &pduSessionResourceSetupRequestTransfer); err != nil {
-				g.XnLog.Warnf("Error unmarshal pdu session resource setup request transfer: %v", err)
-				return
-			}
-			g.XnLog.Tracef("Get PDUSessionResourceSetupRequestTransfer: %+v", pduSessionResourceSetupRequestTransfer)
 		}
 	}
-
+	if len(ulTeid) != 4 {
+		g.XnLog.Errorln("Missing Xn uplink TEID")
+		return
+	}
+	key := sessionKey(imsi, item.PDUSessionID.Value)
+	if _, exists := g.imsiTodlTeidAndUeType.Load(key); exists {
+		g.XnLog.Errorln("Duplicate Xn session")
+		return
+	}
 	xnUe := NewXnUe(imsi, g.teidGenerator.AllocateTeid(), nil)
+	if len(xnUe.dlTeid) != 4 {
+		g.XnLog.Errorln("No Xn TEID available")
+		return
+	}
+	xnUe.id, xnUe.ulTeid = item.PDUSessionID.Value, ulTeid
+	information := buildDCQosFlowPerTNLInformationItem(xnUe.dlTeid, g.ranN3Ip)
+	encoded, err := ie.MarshalBinary(&information)
+	if err != nil {
+		xnUe.Release(g.teidGenerator)
+		g.XnLog.Errorln(err)
+		return
+	}
+	reply, err := NewXnPdu(imsi, encoded).Marshal()
+	if err != nil {
+		xnUe.Release(g.teidGenerator)
+		g.XnLog.Errorln(err)
+		return
+	}
 	g.xnUeConns.Store(xnUe, struct{}{})
-	g.XnLog.Debugf("Allocated DLTEID for XnUe: %s", hex.EncodeToString(xnUe.GetDlTeid()))
-
-	if pduSessionResourceSetupRequestTransfer.ProtocolIEs != nil {
-		for _, item := range pduSessionResourceSetupRequestTransfer.ProtocolIEs.List {
-			if item.AdditionalULNGUUPTNLInformation == nil || len(item.AdditionalULNGUUPTNLInformation.List) == 0 {
-				continue
-			}
-			nguUpTnlInformation := item.AdditionalULNGUUPTNLInformation.List[0].NGUUPTNLInformation
-			if nguUpTnlInformation == nil {
-				continue
-			}
-			if gtpTunnel, ok := nguUpTnlInformation.Choice.(*ie.GTPTunnel); ok && gtpTunnel.GTPTEID != nil {
-				xnUe.SetUlTeid(gtpTunnel.GTPTEID.Value)
-			}
-		}
-	}
-
-	// DC QoS Flow per TNL Information
-	dcQosFlowPerTNLInformationItem := buildDCQosFlowPerTNLInformationItem(xnUe.GetDlTeid(), g.ranN3Ip)
-
-	dcQosFlowPerTNLInformationMarshal, err := ie.MarshalBinary(&dcQosFlowPerTNLInformationItem)
-	if err != nil {
-		g.XnLog.Warnf("Error marshal dc qos flow per tnl information: %v", err)
+	g.dlTeidToUe.Store(hex.EncodeToString(xnUe.dlTeid), xnUe.ranSession)
+	g.imsiTodlTeidAndUeType.Store(key, dlTeidAndUeType{dlTeid: xnUe.dlTeid, ueType: constant.UE_TYPE_XN})
+	if _, err := conn.Write(reply); err != nil {
+		g.XnLog.Errorln(err)
+		xnReleaseUeProcessor(g, conn, imsi)
 		return
 	}
-
-	xnPdu := NewXnPdu(imsi, dcQosFlowPerTNLInformationMarshal)
-	xnPduBytes, err := xnPdu.Marshal()
-	if err != nil {
-		g.XnLog.Warnf("Error marshal xn pdu: %v", err)
-		return
-	}
-
-	n, err := conn.Write(xnPduBytes)
-	if err != nil {
-		g.XnLog.Warnf("Error write dc qos flow per tnl information: %v", err)
-		return
-	}
-	g.XnLog.Tracef("Sent %d bytes of DC QoS Flow per TNL Information to XN", n)
-	g.XnLog.Debugln("Send DC QoS Flow per TNL Information to XN")
-
-	g.dlTeidToUe.Store(hex.EncodeToString(xnUe.GetDlTeid()), xnUe)
-	g.XnLog.Debugf("Stored XN UE %s with DL TEID %s to dlTeidToUe", xnUe.GetIMSI(), hex.EncodeToString(xnUe.GetDlTeid()))
-
-	g.imsiTodlTeidAndUeType.Store(imsi, dlTeidAndUeType{
-		dlTeid: xnUe.GetDlTeid(),
-		ueType: constant.UE_TYPE_XN,
-	})
-	g.XnLog.Debugf("Sent DL TEID %s to imsiTodlTeidAndUeType", hex.EncodeToString(xnUe.GetDlTeid()))
+	g.XnLog.Infof("Secondary session %s established (UL %x, DL %x)", key, ulTeid, xnUe.dlTeid)
 }
 
 func xnPduSessionResourceModifyIndicationProcessor(g *Gnb, conn net.Conn, imsi string, msg *message.PDUSessionResourceModifyIndication, ngapRaw []byte) {
@@ -370,8 +380,10 @@ func xnReleaseUeProcessor(g *Gnb, conn net.Conn, imsi string) bool {
 	g.dlTeidToUe.Delete(hex.EncodeToString(xnUe.GetDlTeid()))
 	g.XnLog.Debugf("Deleted XN UE %s with DL TEID %s from dlTeidToUe", xnUe.GetIMSI(), hex.EncodeToString(xnUe.GetDlTeid()))
 
-	g.addressToUe.Delete(xnUe.GetDataPlaneAddress().String())
-	g.XnLog.Debugf("Deleted XN UE %s with data plane address %s from addressToUe", xnUe.GetIMSI(), xnUe.GetDataPlaneAddress().String())
+	if address := xnUe.GetDataPlaneAddress(); address != nil {
+		g.addressToUe.Delete(address.String())
+	}
+	g.imsiTodlTeidAndUeType.Delete(sessionKey(imsi, xnUe.id))
 
 	xnUe.Release(g.teidGenerator)
 	g.XnLog.Debugf("Released XN UE %s with DL TEID %s", xnUe.GetIMSI(), hex.EncodeToString(xnUe.GetDlTeid()))
